@@ -1,0 +1,727 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { after, before, test } from 'node:test';
+import { createPluginHttpServer, cleanupNativeBundle, syncNativeBundle } from '../index.mjs';
+import { evaluatePreToolUse } from '../hooks/pre-tool-use.mjs';
+import {
+  appendAspectRatioHintToPrompt,
+  generateImagesWithProfile,
+  resolveLinkedPixelSize,
+} from '../lib/image-client.mjs';
+import { buildEndpointUrl, fetchModelsFromProvider, normalizeBaseUrl, parseModelsResponse } from '../lib/providers.mjs';
+import {
+  normalizeSettings,
+  resolveActiveConfig,
+  sanitizeSettingsForAgent,
+  writeJsonAtomic,
+} from '../lib/settings-store.mjs';
+import { createZipBuffer, normalizeZipEntryName } from '../lib/zip.mjs';
+import { executeTool } from '../scripts/mcp-server.mjs';
+
+const TINY_PNG_BASE64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=';
+const TINY_PNG_BUF = Buffer.from(TINY_PNG_BASE64, 'base64');
+
+let mockServer;
+let mockBaseUrl;
+let tempDir;
+
+before(async () => {
+  tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-custom-image-test-'));
+
+  mockServer = http.createServer(async (req, res) => {
+    const url = new URL(req.url || '/', 'http://127.0.0.1');
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const bodyText = Buffer.concat(chunks).toString('utf8');
+    let bodyJson = null;
+    try { bodyJson = JSON.parse(bodyText); } catch {}
+
+    if (req.method === 'GET' && url.pathname === '/tiny.png') {
+      res.writeHead(200, { 'Content-Type': 'image/png' });
+      res.end(TINY_PNG_BUF);
+      return;
+    }
+
+    if (req.method === 'GET' && url.pathname === '/v1/models') {
+      if (req.headers.authorization !== 'Bearer test-key') {
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: { message: 'Invalid API key' } }));
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        data: [
+          { id: 'gpt-4o-mini', supported_endpoint_types: ['OpenAI Chat Completions'] },
+          { id: 'flux-pro', supported_endpoint_types: ['OpenAI Images'] },
+          { id: 'gpt-image-1', supported_endpoint_types: ['OpenAI Images', 'OpenAI Chat Completions'] },
+          { id: 'grok-imagine-image', supported_endpoint_types: ['OpenAI Responses'] },
+        ],
+      }));
+      return;
+    }
+
+    if (req.method === 'GET' && url.pathname === '/v1beta/models') {
+      // Simulate a Gemini relay that requires Bearer instead of x-goog-api-key
+      if (req.headers.authorization !== 'Bearer gemini-bearer-key' && req.headers['x-goog-api-key'] !== 'gemini-native-key') {
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: { message: 'Unauthorized' } }));
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        models: [
+          { name: 'models/gemini-2.5-flash', supportedGenerationMethods: ['generateContent'] },
+          { name: 'models/gemini-2.5-flash-image', displayName: 'Nano Banana', supportedGenerationMethods: ['generateContent'] },
+          { name: 'models/imagen-3.0-generate-002', supportedGenerationMethods: ['predict'] },
+        ],
+      }));
+      return;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/v1/images/generations') {
+      if (bodyJson?.size === '1440x2560' && bodyJson?.model === 'strict-openai-size-model') {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: { message: 'Unsupported size: 1440x2560' } }));
+        return;
+      }
+      if (bodyJson?.size === '1024x1536' && bodyJson?.model === 'strict-openai-size-model') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          data: [{ b64_json: TINY_PNG_BASE64, revised_prompt: `used:${bodyJson.size};prompt:${bodyJson.prompt}` }],
+        }));
+        return;
+      }
+      if (bodyJson?.size === '4K' && bodyJson?.model === 'gpt-image-2.6-sunburst') {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: { message: 'Invalid size: 4K' } }));
+        return;
+      }
+      if (bodyJson?.response_format && bodyJson?.model === 'no-response-format-model') {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: { message: 'Unknown parameter: response_format' } }));
+        return;
+      }
+      if (bodyJson?.model === 'legacy-dalle-quality-model' && bodyJson?.quality === 'high') {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: { message: 'Unsupported quality: high' } }));
+        return;
+      }
+      if (bodyJson?.model === 'legacy-dalle-quality-model' && bodyJson?.quality === 'hd') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          data: [{ b64_json: TINY_PNG_BASE64, revised_prompt: `legacyQuality:${bodyJson.quality}` }],
+        }));
+        return;
+      }
+      if (bodyJson?.model === 'no-moderation-model' && bodyJson?.moderation) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: { message: 'Unknown parameter: moderation' } }));
+        return;
+      }
+      if (bodyJson?.model === 'echo-params-model') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          data: [{ b64_json: TINY_PNG_BASE64, revised_prompt: `quality:${bodyJson.quality || ''};moderation:${bodyJson.moderation || ''}` }],
+        }));
+        return;
+      }
+      if (bodyJson?.model === 'url-return-model') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          data: [{ url: `${mockBaseUrl}/tiny.png`, revised_prompt: 'mock revised' }],
+        }));
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        data: [{ b64_json: TINY_PNG_BASE64 }],
+      }));
+      return;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/v1/images/edits') {
+      const hasHighQuality = bodyText.includes('name="quality"\r\n\r\nhigh');
+      const hasLowMod = bodyText.includes('name="moderation"\r\n\r\nlow');
+      const hasLinkedSize = bodyText.includes('name="size"\r\n\r\n1440x2560');
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        data: [{
+          b64_json: TINY_PNG_BASE64,
+          revised_prompt: `editParams:${hasHighQuality}:${hasLowMod}:${hasLinkedSize}`,
+        }],
+      }));
+      return;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/v1/responses') {
+      if (bodyJson?.model === 'gpt-5.5') {
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        res.end([
+          `data: ${JSON.stringify({ type: 'response.image_generation_call.partial_image', partial_image_b64: TINY_PNG_BASE64 })}`,
+          '',
+          `data: ${JSON.stringify({ type: 'response.output_item.done', item: { type: 'image_generation_call', result: TINY_PNG_BASE64 } })}`,
+          '',
+          'data: [DONE]',
+          '',
+        ].join('\n'));
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        output: [{ type: 'image_generation_call', result: TINY_PNG_BASE64 }],
+      }));
+      return;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/v1/chat/completions') {
+      if (bodyJson?.model === 'safety-blocked-model') {
+        res.writeHead(400, {
+          'Content-Type': 'application/json',
+          'X-Oneapi-Request-Id': 'req-safety-999',
+        });
+        res.end(JSON.stringify({ error: { message: 'Request blocked by content_policy_violation safety filter' } }));
+        return;
+      }
+      if (bodyJson?.model === 'rate-limited-model') {
+        res.writeHead(429, {
+          'Content-Type': 'application/json',
+          'Retry-After': '12',
+          'X-Oneapi-Request-Id': 'req-429-888',
+        });
+        res.end(JSON.stringify({ error: { message: 'Rate limit exceeded' } }));
+        return;
+      }
+      if (bodyJson?.model === 'gpt-image-2.6-sunburst') {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: { message: 'This model is not supported on the Chat Completions endpoint' } }));
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        choices: [
+          {
+            message: {
+              content: `已为您绘制完成：\n![result](data:image/png;base64,${TINY_PNG_BASE64})`,
+            },
+          },
+        ],
+      }));
+      return;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/v1beta/models/gemini-2.5-flash-image:generateContent') {
+      if (bodyJson?.generationConfig?.imageConfig && bodyJson?.contents?.[0]?.parts?.some((p) => p.text?.includes('no-config'))) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: { message: 'imageConfig is not supported' } }));
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        candidates: [
+          {
+            content: {
+              parts: [
+                { text: '生成完成' },
+                { inlineData: { mimeType: 'image/png', data: TINY_PNG_BASE64 } },
+              ],
+            },
+          },
+        ],
+      }));
+      return;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/v1beta/models/imagen-3.0-generate-002:predict') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        predictions: [
+          { bytesBase64Encoded: TINY_PNG_BASE64, mimeType: 'image/png' },
+        ],
+      }));
+      return;
+    }
+
+    res.writeHead(404);
+    res.end('Not found');
+  });
+
+  await new Promise((resolve) => {
+    mockServer.listen(0, '127.0.0.1', () => {
+      const addr = mockServer.address();
+      mockBaseUrl = `http://127.0.0.1:${addr.port}`;
+      resolve();
+    });
+  });
+});
+
+after(async () => {
+  await new Promise((resolve) => mockServer.close(resolve));
+  fs.rmSync(tempDir, { recursive: true, force: true });
+});
+
+test('settings normalization and agent sanitization never leak secrets', () => {
+  const settings = normalizeSettings({
+    defaultProfileId: 'p1',
+    defaultModel: 'flux-pro',
+    localBridgeKey: 'super-secret-bridge-key',
+    profiles: [
+      {
+        id: 'p1',
+        name: '我的中转站',
+        protocol: 'openai-images',
+        baseUrl: 'https://relay.example.com/v1',
+        apiKey: 'sk-super-secret-key-12345',
+        defaultModel: 'flux-pro',
+        models: [{ id: 'flux-pro', likelyImage: true }],
+      },
+    ],
+  });
+
+  const safe = sanitizeSettingsForAgent(settings);
+  const jsonText = JSON.stringify(safe);
+  assert.equal(jsonText.includes('sk-super-secret'), false);
+  assert.equal(jsonText.includes('super-secret-bridge-key'), false);
+  assert.equal(safe.profiles[0].hasApiKey, true);
+  assert.equal(safe.defaultModel, 'flux-pro');
+
+  const resolved = resolveActiveConfig(settings);
+  assert.equal(resolved.profile.id, 'p1');
+  assert.equal(resolved.model, 'flux-pro');
+});
+
+test('URL builder handles bare domains and versioned URLs cleanly', () => {
+  assert.equal(
+    buildEndpointUrl('https://relay.example.com', '/models', 'openai-images'),
+    'https://relay.example.com/v1/models',
+  );
+  assert.equal(
+    buildEndpointUrl('https://relay.example.com/v1/', '/images/generations', 'openai-images'),
+    'https://relay.example.com/v1/images/generations',
+  );
+  assert.equal(
+    buildEndpointUrl('https://ark.cn-beijing.volces.com/api/v3', '/images/generations', 'openai-images'),
+    'https://ark.cn-beijing.volces.com/api/v3/images/generations',
+  );
+  assert.equal(
+    buildEndpointUrl('https://generativelanguage.googleapis.com', '/models', 'gemini-generate'),
+    'https://generativelanguage.googleapis.com/v1beta/models',
+  );
+  assert.equal(
+    buildEndpointUrl('https://generativelanguage.googleapis.com/v1beta', '/models', 'gemini-generate'),
+    'https://generativelanguage.googleapis.com/v1beta/models',
+  );
+  assert.equal(
+    buildEndpointUrl('https://meta-api.vip/v1', '/models/gemini-3-pro-image-preview:generateContent', 'gemini-generate'),
+    'https://meta-api.vip/v1beta/models/gemini-3-pro-image-preview:generateContent',
+  );
+  assert.throws(() => normalizeBaseUrl('https://docs.meta-api.com/reference/overview'), /文档网址/);
+});
+
+test('fetchModelsFromProvider fetches, parses supported_endpoint_types, and sorts image models first', async () => {
+  const openaiRes = await fetchModelsFromProvider({
+    protocol: 'openai-images',
+    baseUrl: mockBaseUrl,
+    apiKey: 'test-key',
+  });
+  assert.equal(openaiRes.models.length, 4);
+  assert.equal(openaiRes.models[0].likelyImage, true);
+  assert.equal(openaiRes.models[3].id, 'gpt-4o-mini');
+  const grokModel = openaiRes.models.find((m) => m.id === 'grok-imagine-image');
+  assert.deepEqual(grokModel.endpoints, ['openai-responses']);
+
+  const geminiRes = await fetchModelsFromProvider({
+    protocol: 'gemini-generate',
+    baseUrl: `${mockBaseUrl}/v1beta`,
+    apiKey: 'gemini-bearer-key',
+    authMode: 'bearer',
+  });
+  assert.equal(geminiRes.models.length, 3);
+  assert.ok(geminiRes.models.some((m) => m.id === 'gemini-2.5-flash-image' && m.likelyImage));
+  assert.ok(geminiRes.models.some((m) => m.id === 'imagen-3.0-generate-002' && m.likelyImage));
+});
+
+test('parseModelsResponse handles Gemini models/ prefix cleanly', () => {
+  const parsed = parseModelsResponse({
+    models: [{ name: 'models/imagen-4.0-generate-001', supportedGenerationMethods: ['predict'] }],
+  }, 'gemini-imagen');
+  assert.equal(parsed[0].id, 'imagen-4.0-generate-001');
+  assert.equal(parsed[0].likelyImage, true);
+});
+
+test('image generation works across all 4 protocols + image editing + disk output', async () => {
+  const outDir = path.join(tempDir, 'outputs');
+  const refImgPath = path.join(tempDir, 'ref.png');
+  fs.writeFileSync(refImgPath, TINY_PNG_BUF);
+
+  // 1. OpenAI standard + URL download + response_format fallback
+  const r1 = await generateImagesWithProfile({
+    profile: { id: 'p1', name: 'OpenAI', protocol: 'openai-images', baseUrl: mockBaseUrl, apiKey: 'test-key' },
+    model: 'no-response-format-model',
+    prompt: 'a cute cat',
+    outputPath: path.join(outDir, 'cat.png'),
+  });
+  assert.equal(fs.existsSync(r1.images[0].filePath), true);
+
+  const r1Url = await generateImagesWithProfile({
+    profile: { id: 'p1', name: 'OpenAI', protocol: 'openai-images', baseUrl: mockBaseUrl, apiKey: 'test-key' },
+    model: 'url-return-model',
+    prompt: 'a cat from url',
+    outputDir: outDir,
+  });
+  assert.equal(fs.existsSync(r1Url.images[0].filePath), true);
+
+  // 2. OpenAI edit with reference image
+  const rEdit = await generateImagesWithProfile({
+    profile: { id: 'p1', name: 'OpenAI', protocol: 'openai-images', baseUrl: mockBaseUrl, apiKey: 'test-key' },
+    model: 'gpt-image-1',
+    prompt: 'add sunglasses',
+    imagePaths: [refImgPath],
+    outputDir: outDir,
+  });
+  assert.equal(fs.existsSync(rEdit.images[0].filePath), true);
+
+  // 3. OpenAI chat image mode
+  const rChat = await generateImagesWithProfile({
+    profile: { id: 'p2', name: 'ChatRelay', protocol: 'openai-chat', baseUrl: mockBaseUrl, apiKey: 'test-key' },
+    model: 'nano-banana',
+    prompt: 'cyberpunk city',
+    imagePaths: [refImgPath],
+    outputDir: outDir,
+  });
+  assert.equal(fs.existsSync(rChat.images[0].filePath), true);
+
+  // 4. Gemini generateContent (with imageConfig 400 fallback)
+  const rGemini = await generateImagesWithProfile({
+    profile: { id: 'p3', name: 'Gemini', protocol: 'gemini-generate', baseUrl: mockBaseUrl, apiKey: 'gemini-native-key' },
+    model: 'gemini-2.5-flash-image',
+    prompt: 'no-config test sunset',
+    aspectRatio: '16:9',
+    imagePaths: [refImgPath],
+    outputDir: outDir,
+  });
+  assert.equal(fs.existsSync(rGemini.images[0].filePath), true);
+  assert.equal(rGemini.textNote, '生成完成');
+
+  // 5. Imagen predict
+  const rImagen = await generateImagesWithProfile({
+    profile: { id: 'p4', name: 'Imagen', protocol: 'gemini-imagen', baseUrl: mockBaseUrl, apiKey: 'gemini-native-key' },
+    model: 'imagen-3.0-generate-002',
+    prompt: 'mountain lake',
+    aspectRatio: '16:9',
+    outputDir: outDir,
+  });
+  assert.equal(fs.existsSync(rImagen.images[0].filePath), true);
+});
+
+test('PreToolUse hook intercepts built-in image-generator only when enabled', () => {
+  const settingsPath = path.join(tempDir, 'hook-settings.json');
+  writeJsonAtomic(settingsPath, { enabled: true, interceptBuiltinImageGen: true });
+
+  const denyRes = evaluatePreToolUse(
+    { toolCall: { name: 'invoke_subagent', args: { TypeName: 'image-generator' } } },
+    settingsPath,
+  );
+  assert.equal(denyRes.decision, 'deny');
+
+  const allowOther = evaluatePreToolUse(
+    { toolCall: { name: 'invoke_subagent', args: { TypeName: 'research' } } },
+    settingsPath,
+  );
+  assert.equal(allowOther.decision, 'allow');
+
+  writeJsonAtomic(settingsPath, { enabled: true, interceptBuiltinImageGen: false });
+  const allowWhenDisabled = evaluatePreToolUse(
+    { toolCall: { name: 'invoke_subagent', args: { TypeName: 'image-generator' } } },
+    settingsPath,
+  );
+  assert.equal(allowWhenDisabled.decision, 'allow');
+});
+
+test('MCP executeTool lists models safely and generates image', async () => {
+  const settingsPath = path.join(tempDir, 'mcp-settings.json');
+  const outDir = path.join(tempDir, 'mcp-out');
+  writeJsonAtomic(settingsPath, {
+    enabled: true,
+    interceptBuiltinImageGen: true,
+    defaultProfileId: 'relay',
+    defaultModel: 'gpt-image-1',
+    defaultOutputDir: outDir,
+    profiles: [
+      {
+        id: 'relay',
+        name: '中转站',
+        protocol: 'openai-images',
+        baseUrl: mockBaseUrl,
+        apiKey: 'test-key',
+        defaultModel: 'gpt-image-1',
+        models: [{ id: 'gpt-image-1', likelyImage: true }],
+      },
+    ],
+  });
+
+  const listRes = await executeTool('list_image_models', {}, { settingsPath });
+  const listText = listRes.content[0].text;
+  assert.equal(listText.includes('test-key'), false);
+  assert.ok(listText.includes('gpt-image-1'));
+
+  const genRes = await executeTool('generate_image', { prompt: 'hello world' }, { settingsPath });
+  assert.equal(genRes.isError, false);
+  assert.equal(genRes.content[1].type, 'image');
+  const parsedSummary = JSON.parse(genRes.content[0].text);
+  assert.equal(fs.existsSync(parsedSummary.savedFiles[0].filePath), true);
+});
+
+test('HTTP server auth + endpoints + native sync/cleanup', async () => {
+  const settingsPath = path.join(tempDir, 'daemon-settings.json');
+  const nativeDir = path.join(tempDir, 'native-out');
+  const dataDir = path.join(tempDir, 'data-out');
+
+  const settings = normalizeSettings({
+    enabled: true,
+    interceptBuiltinImageGen: true,
+    localBridgeKey: 'bridge-key-123',
+    defaultProfileId: 'relay',
+    defaultModel: 'flux-pro',
+    profiles: [
+      {
+        id: 'relay',
+        name: 'Relay',
+        protocol: 'openai-images',
+        baseUrl: mockBaseUrl,
+        apiKey: 'test-key',
+        defaultModel: 'flux-pro',
+      },
+    ],
+  });
+  writeJsonAtomic(settingsPath, settings);
+
+  const state = syncNativeBundle({ nativeDir, settingsPath, dataDir, settings });
+  assert.equal(state.synced, true);
+  assert.equal(fs.existsSync(path.join(nativeDir, 'mcp_config.json')), true);
+  assert.equal(fs.existsSync(path.join(nativeDir, 'hooks.json')), true);
+  assert.equal(fs.existsSync(path.join(nativeDir, 'rules', 'AGENTS.md')), true);
+
+  const server = createPluginHttpServer({
+    manifest: { id: 'antigravity-dock-plugins-community.agy-custom-image', version: '1.0.0' },
+    settingsPath,
+    getState: () => state,
+  });
+
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = server.address().port;
+
+  try {
+    const healthRes = await fetch(`http://127.0.0.1:${port}/health`);
+    assert.equal(healthRes.status, 200);
+    const healthJson = await healthRes.json();
+    assert.equal(healthJson.ok, true);
+    assert.equal(healthJson.defaultModel, 'flux-pro');
+
+    const unauthRes = await fetch(`http://127.0.0.1:${port}/api/fetch-models`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    assert.equal(unauthRes.status, 401);
+
+    const modelsRes = await fetch(`http://127.0.0.1:${port}/api/fetch-models`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-AGY-Bridge-Key': 'bridge-key-123',
+      },
+      body: JSON.stringify({}),
+    });
+    assert.equal(modelsRes.status, 200);
+    const modelsJson = await modelsRes.json();
+    assert.equal(modelsJson.models.length, 4);
+
+    const previewRes = await fetch(`http://127.0.0.1:${port}/api/test-generate`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-AGY-Bridge-Key': 'bridge-key-123',
+      },
+      body: JSON.stringify({ prompt: 'preview cat' }),
+    });
+    assert.equal(previewRes.status, 200);
+    const previewJson = await previewRes.json();
+    assert.equal(previewJson.images[0].base64, TINY_PNG_BASE64);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+
+  assert.equal(cleanupNativeBundle(nativeDir), true);
+  assert.equal(fs.existsSync(nativeDir), false);
+});
+
+test('zip helper blocks Zip-Slip paths and creates valid archive', () => {
+  assert.throws(() => normalizeZipEntryName('../evil.js'));
+  assert.throws(() => normalizeZipEntryName('/etc/passwd'));
+  assert.throws(() => normalizeZipEntryName('C:\\evil.txt'));
+
+  const zip = createZipBuffer([{ name: 'agy-plugin.json', data: '{"schemaVersion":1}' }]);
+  assert.equal(zip.readUInt32LE(0), 0x04034b50);
+});
+
+test('endpoint mismatch auto-fallback and openai-auto routing handle gpt-image and 4K size cleanly', async () => {
+  const fallbackRes = await generateImagesWithProfile({
+    profile: { id: 'p-chat', name: 'RelayChat', protocol: 'openai-chat', baseUrl: mockBaseUrl, apiKey: 'test-key' },
+    model: 'gpt-image-2.6-sunburst',
+    prompt: 'sunglasses cat',
+    size: '4K',
+    saveToDisk: false,
+  });
+  assert.equal(fallbackRes.protocol, 'openai-images');
+  assert.equal(fallbackRes.images[0].base64, TINY_PNG_BASE64);
+
+  const autoGpt = await generateImagesWithProfile({
+    profile: { id: 'p-auto', name: 'RelayAuto', protocol: 'openai-auto', baseUrl: mockBaseUrl, apiKey: 'test-key' },
+    model: 'gpt-image-2.6-sunburst',
+    prompt: 'sunglasses cat',
+    size: '4K',
+    saveToDisk: false,
+  });
+  assert.equal(autoGpt.protocol, 'openai-images');
+
+  const autoBanana = await generateImagesWithProfile({
+    profile: { id: 'p-auto', name: 'RelayAuto', protocol: 'openai-auto', baseUrl: mockBaseUrl, apiKey: 'test-key' },
+    model: 'gemini-nano-banana-2.1',
+    prompt: 'sunglasses cat',
+    saveToDisk: false,
+  });
+  assert.equal(autoBanana.protocol, 'openai-chat');
+});
+
+test('openai-responses supports JSON and SSE, declared endpoints guide routing, and safety/429 errors never bypass', async () => {
+  // Declared endpoint routing sends grok-imagine-image directly to /v1/responses
+  const grokRes = await generateImagesWithProfile({
+    profile: {
+      id: 'p-meta',
+      name: 'MetaAPI',
+      protocol: 'openai-auto',
+      baseUrl: mockBaseUrl,
+      apiKey: 'test-key',
+      models: [{ id: 'grok-imagine-image', likelyImage: true, endpoints: ['openai-responses'] }],
+    },
+    model: 'grok-imagine-image',
+    prompt: 'a futuristic robot',
+    saveToDisk: false,
+  });
+  assert.equal(grokRes.protocol, 'openai-responses');
+  assert.equal(grokRes.images[0].base64, TINY_PNG_BASE64);
+
+  // SSE streaming response parsing for gpt-5.5
+  const sseRes = await generateImagesWithProfile({
+    profile: { id: 'p-resp', name: 'Resp', protocol: 'openai-responses', baseUrl: mockBaseUrl, apiKey: 'test-key' },
+    model: 'gpt-5.5',
+    prompt: 'a minimalist studio',
+    saveToDisk: false,
+  });
+  assert.equal(sseRes.protocol, 'openai-responses');
+  assert.equal(sseRes.images[0].base64, TINY_PNG_BASE64);
+
+  // Safety block must NOT switch endpoints and must include request ID
+  await assert.rejects(
+    () => generateImagesWithProfile({
+      profile: { id: 'p-safe', name: 'Safe', protocol: 'openai-chat', baseUrl: mockBaseUrl, apiKey: 'test-key' },
+      model: 'safety-blocked-model',
+      prompt: 'test',
+      saveToDisk: false,
+    }),
+    /req-safety-999/,
+  );
+
+  // 429 rate limit must surface Retry-After and request ID without switching
+  await assert.rejects(
+    () => generateImagesWithProfile({
+      profile: { id: 'p-rate', name: 'Rate', protocol: 'openai-chat', baseUrl: mockBaseUrl, apiKey: 'test-key' },
+      model: 'rate-limited-model',
+      prompt: 'test',
+      saveToDisk: false,
+    }),
+    /req-429-888.*12 秒/,
+  );
+});
+
+test('aspect ratio and resolution linkage calculates exact pixels, steps down cleanly, and appends English ratio hint', async () => {
+  assert.equal(resolveLinkedPixelSize('1:1', '2K'), '2048x2048');
+  assert.equal(resolveLinkedPixelSize('1:2', '2K'), '2048x4096');
+  assert.equal(resolveLinkedPixelSize('9:16', '2K'), '1440x2560');
+  assert.equal(resolveLinkedPixelSize('9:16', '4K'), '2304x4096');
+  assert.equal(resolveLinkedPixelSize('16:9', '1K'), '1280x720');
+  assert.equal(resolveLinkedPixelSize('9:16', '1080x1920'), '1080x1920');
+
+  assert.equal(
+    appendAspectRatioHintToPrompt('A fresh poster with Chinese title "最美安医er"', '9:16'),
+    'A fresh poster with Chinese title "最美安医er", vertical 9:16 aspect ratio composition',
+  );
+  assert.equal(
+    appendAspectRatioHintToPrompt('Vertical 9:16 poster with "最美安医er"', '9:16'),
+    'Vertical 9:16 poster with "最美安医er"',
+  );
+
+  // Strict model rejecting 1440x2560 steps down to standard 1024x1536 portrait and keeps ratio hint
+  const res = await generateImagesWithProfile({
+    profile: { id: 'p-strict', name: 'Strict', protocol: 'openai-images', baseUrl: mockBaseUrl, apiKey: 'test-key' },
+    model: 'strict-openai-size-model',
+    prompt: 'A bright flat campus poster with Chinese title "最美安医er"',
+    aspectRatio: '9:16',
+    size: '2K',
+    saveToDisk: false,
+  });
+  assert.ok(res.textNote.includes('used:1024x1536'));
+  assert.ok(res.textNote.includes('vertical 9:16 aspect ratio composition'));
+});
+
+test('quality and moderation work on generations and edits with legacy and unsupported-param fallback', async () => {
+  // Generations sends quality & moderation
+  const genEcho = await generateImagesWithProfile({
+    profile: { id: 'p-q', name: 'Q', protocol: 'openai-images', baseUrl: mockBaseUrl, apiKey: 'test-key' },
+    model: 'echo-params-model',
+    prompt: 'A sleek tech poster',
+    quality: 'high',
+    moderation: 'low',
+    saveToDisk: false,
+  });
+  assert.equal(genEcho.textNote, 'quality:high;moderation:low');
+
+  // Legacy model maps high -> hd cleanly
+  const legacyRes = await generateImagesWithProfile({
+    profile: { id: 'p-legacy', name: 'L', protocol: 'openai-images', baseUrl: mockBaseUrl, apiKey: 'test-key' },
+    model: 'legacy-dalle-quality-model',
+    prompt: 'A retro poster',
+    quality: 'high',
+    saveToDisk: false,
+  });
+  assert.equal(legacyRes.textNote, 'legacyQuality:hd');
+
+  // Unsupported moderation falls back cleanly without breaking generation
+  const noModRes = await generateImagesWithProfile({
+    profile: { id: 'p-nm', name: 'NM', protocol: 'openai-images', baseUrl: mockBaseUrl, apiKey: 'test-key' },
+    model: 'no-moderation-model',
+    prompt: 'A flat icon',
+    moderation: 'high',
+    saveToDisk: false,
+  });
+  assert.equal(noModRes.images[0].base64, TINY_PNG_BASE64);
+
+  // Image edits also sends quality, moderation, and linked 9:16 + 2K -> 1440x2560
+  const refImgPath = path.join(tempDir, 'edit-ref.png');
+  fs.writeFileSync(refImgPath, TINY_PNG_BUF);
+  const editRes = await generateImagesWithProfile({
+    profile: { id: 'p-edit', name: 'E', protocol: 'openai-images', baseUrl: mockBaseUrl, apiKey: 'test-key' },
+    model: 'gpt-image-2.6-sunburst',
+    prompt: 'Change subtitle font',
+    imagePaths: [refImgPath],
+    aspectRatio: '9:16',
+    size: '2K',
+    quality: 'high',
+    moderation: 'low',
+    saveToDisk: false,
+  });
+  assert.equal(editRes.textNote, 'editParams:true:true:true');
+});

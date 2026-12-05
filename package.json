@@ -1,0 +1,21 @@
+{
+  "name": "antigravity-dock-plugins-community.agy-custom-image",
+  "version": "1.0.4",
+  "description": "Custom image generation plugin for Antigravity supporting mainstream official APIs, third-party relays, auto model discovery, and default model selection.",
+  "type": "module",
+  "main": "index.mjs",
+  "author": "HaoAn",
+  "license": "GPL-3.0-only",
+  "homepage": "https://github.com/antigravity-dock-plugins-community/agy-custom-image",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/antigravity-dock-plugins-community/agy-custom-image.git"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "build": "node scripts/package.mjs"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

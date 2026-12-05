@@ -1,0 +1,32 @@
+{
+  "schemaVersion": 1,
+  "id": "antigravity-dock-plugins-community.agy-custom-image",
+  "name": "AGY 自定义生图模型",
+  "version": "1.0.4",
+  "author": "HaoAn",
+  "description": "为 Antigravity 接入自定义生图与改图接口：支持主流官方 API Key 与第三方中转站，可在管理页自动拉取模型列表、设定默认模型并一键测试生图。",
+  "categories": [
+    "utility"
+  ],
+  "homepage": "https://github.com/antigravity-dock-plugins-community/agy-custom-image",
+  "type": "node-companion",
+  "command": "node",
+  "launchArgs": [
+    "plugins\\antigravity-dock-plugins-community.agy-custom-image\\index.mjs",
+    "--daemon"
+  ],
+  "attachArgs": [
+    "plugins\\antigravity-dock-plugins-community.agy-custom-image\\index.mjs",
+    "--daemon"
+  ],
+  "stopArgs": [
+    "plugins\\antigravity-dock-plugins-community.agy-custom-image\\index.mjs",
+    "--stop"
+  ],
+  "healthUrl": "http://127.0.0.1:12536/health",
+  "processMatch": "antigravity-dock-plugins-community.agy-custom-image\\index.mjs",
+  "enabled": true,
+  "autoAttach": true,
+  "hasSettings": true,
+  "settingsEntry": "settings.html"
+}
