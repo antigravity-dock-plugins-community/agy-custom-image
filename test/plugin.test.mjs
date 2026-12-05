@@ -4,13 +4,17 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { after, before, test } from 'node:test';
-import { createPluginHttpServer, cleanupNativeBundle, syncNativeBundle } from '../index.mjs';
+import vm from 'node:vm';
+import { applyChatUiAction, createPluginHttpServer, cleanupNativeBundle, syncNativeBundle } from '../index.mjs';
 import { evaluatePreToolUse } from '../hooks/pre-tool-use.mjs';
+import { isAntigravityChatPageUrl, isValidLocalDebuggerUrl } from '../lib/cdp-bridge.mjs';
+import { buildInjectedScriptSource } from '../lib/chat-switcher-ui.mjs';
 import {
   appendAspectRatioHintToPrompt,
   generateImagesWithProfile,
   resolveLinkedPixelSize,
 } from '../lib/image-client.mjs';
+import { buildChatSwitcherSnapshot, classifyModelVendor, resolveSliderDescriptor } from '../lib/model-vendors.mjs';
 import { buildEndpointUrl, fetchModelsFromProvider, normalizeBaseUrl, parseModelsResponse } from '../lib/providers.mjs';
 import {
   normalizeSettings,
@@ -724,4 +728,138 @@ test('quality and moderation work on generations and edits with legacy and unsup
     saveToDisk: false,
   });
   assert.equal(editRes.textNote, 'editParams:true:true:true');
+});
+
+test('vendor grouping, linked slider descriptor, and chat switcher snapshot classify and sanitize properly', () => {
+  assert.equal(classifyModelVendor('gpt-image-2.6-sunburst').id, 'openai');
+  assert.equal(classifyModelVendor('openai/dall-e-3').id, 'openai');
+  assert.equal(classifyModelVendor('gemini-3-pro-image-preview').id, 'google');
+  assert.equal(classifyModelVendor('nano-banana-pro').id, 'google');
+  assert.equal(classifyModelVendor('flux-1.1-pro').id, 'flux');
+  assert.equal(classifyModelVendor('doubao-seedream-4-0').id, 'bytedance');
+  assert.equal(classifyModelVendor('qwen-image-plus').id, 'alibaba');
+  assert.equal(classifyModelVendor('grok-imagine-image').id, 'xai');
+
+  const snapshot = buildChatSwitcherSnapshot({
+    enabled: true,
+    activeChannel: 'custom',
+    defaultProfileId: 'relay-1',
+    defaultModel: 'gpt-image-2.6-sunburst',
+    defaultQuality: 'high',
+    defaultSize: '2K',
+    defaultAspectRatio: '9:16',
+    profiles: [
+      {
+        id: 'relay-1',
+        name: '我的中转站',
+        protocol: 'openai-auto',
+        baseUrl: 'https://relay.example.com/v1',
+        apiKey: 'secret-never-leak',
+        defaultModel: 'gpt-image-2.6-sunburst',
+        models: [
+          { id: 'gpt-4o', likelyImage: false },
+          { id: 'claude-opus-4-5', likelyImage: false },
+          { id: 'deepseek-v4', likelyImage: false },
+          { id: 'gpt-image-2.6-sunburst', likelyImage: true },
+          { id: 'gemini-3-pro-image', likelyImage: true },
+          { id: 'flux-kontext-pro', likelyImage: true },
+        ],
+      },
+    ],
+  });
+
+  const serialized = JSON.stringify(snapshot);
+  assert.ok(!serialized.includes('secret-never-leak'));
+  assert.ok(!serialized.includes('claude-opus-4-5'));
+  assert.ok(!serialized.includes('deepseek-v4'));
+  assert.equal(snapshot.shortLabel, 'gpt-image-2.6-sunburst');
+  assert.equal(snapshot.activeVendorId, 'openai');
+  assert.equal(snapshot.slider.recommendedKind, 'quality');
+  assert.equal(snapshot.slider.quality.value, 'high');
+  assert.equal(snapshot.slider.size.value, '2K');
+  assert.ok(snapshot.vendorGroups.some((g) => g.id === 'openai' && g.hasActive && g.models.length === 1));
+  assert.ok(!snapshot.vendorGroups.some((g) => g.id === 'anthropic' || g.id === 'deepseek'));
+  assert.ok(snapshot.vendorGroups.some((g) => g.id === 'google' && g.models[0].id === 'gemini-3-pro-image'));
+
+  // Gemini image model recommends resolution slider; builtin disables slider
+  const geminiSlider = resolveSliderDescriptor({
+    activeChannel: 'custom',
+    defaultModel: 'gemini-3-pro-image',
+    defaultSize: '2K',
+  });
+  assert.equal(geminiSlider.recommendedKind, 'size');
+
+  const builtinSlider = resolveSliderDescriptor({ activeChannel: 'builtin' });
+  assert.equal(builtinSlider.recommendedKind, 'builtin');
+  assert.equal(builtinSlider.disabled, true);
+});
+
+test('chat switcher actions update activeChannel, pre-tool-use, and mcp-server live without leaking UI syntax errors', async () => {
+  const settingsPath = path.join(tempDir, 'switcher-settings.json');
+  writeJsonAtomic(settingsPath, {
+    enabled: true,
+    interceptBuiltinImageGen: true,
+    showChatModelSwitcher: true,
+    activeChannel: 'custom',
+    defaultProfileId: 'p1',
+    defaultModel: 'gpt-image-2.6-sunburst',
+    profiles: [
+      {
+        id: 'p1',
+        name: 'Meta-API',
+        protocol: 'openai-images',
+        baseUrl: mockBaseUrl,
+        apiKey: 'test-key',
+        defaultModel: 'gpt-image-2.6-sunburst',
+        models: [
+          { id: 'gpt-image-2.6-sunburst', likelyImage: true },
+          { id: 'nano-banana-pro', likelyImage: true },
+        ],
+      },
+    ],
+  });
+
+  // 1. Custom mode intercepts built-in image-generator
+  assert.equal(
+    evaluatePreToolUse({ toolCall: { name: 'invoke_subagent', args: { TypeName: 'image-generator' } } }, settingsPath).decision,
+    'deny',
+  );
+
+  // 2. Switching to AGY built-in Nano Banana 2.1 allows image-generator & redirects generate_image
+  const toBuiltin = applyChatUiAction({ settingsPath, action: { type: 'select-builtin' } });
+  assert.equal(toBuiltin.settings.activeChannel, 'builtin');
+  assert.equal(toBuiltin.snapshot.shortLabel, 'Nano Banana 2.1');
+  assert.equal(
+    evaluatePreToolUse({ toolCall: { name: 'invoke_subagent', args: { TypeName: 'image-generator' } } }, settingsPath).decision,
+    'allow',
+  );
+  await assert.rejects(
+    () => executeTool('generate_image', { prompt: 'cute cat' }, { settingsPath }),
+    /Nano Banana 2\.1/,
+  );
+
+  // 3. Selecting a vendor model switches back to custom immediately + updates slider settings
+  const toModel = applyChatUiAction({
+    settingsPath,
+    action: { type: 'select-model', profileId: 'p1', modelId: 'gpt-image-2.6-sunburst' },
+  });
+  assert.equal(toModel.settings.activeChannel, 'custom');
+  assert.equal(
+    evaluatePreToolUse({ toolCall: { name: 'invoke_subagent', args: { TypeName: 'image-generator' } } }, settingsPath).decision,
+    'deny',
+  );
+  applyChatUiAction({ settingsPath, action: { type: 'set-quality', value: 'high' } });
+  applyChatUiAction({ settingsPath, action: { type: 'set-size', value: '2K' } });
+  const ratioRes = applyChatUiAction({ settingsPath, action: { type: 'set-aspect-ratio', value: '9:16' } });
+  assert.equal(ratioRes.settings.defaultQuality, 'high');
+  assert.equal(ratioRes.settings.defaultSize, '2K');
+  assert.equal(ratioRes.settings.defaultAspectRatio, '9:16');
+
+  // 4. Generated browser script must parse cleanly as valid JS & CDP URL checks stay strict
+  const scriptSource = buildInjectedScriptSource(ratioRes.snapshot);
+  assert.doesNotThrow(() => new vm.Script(scriptSource));
+  assert.equal(isValidLocalDebuggerUrl('ws://127.0.0.1:10605/devtools/page/ABC', 10605), true);
+  assert.equal(isValidLocalDebuggerUrl('ws://evil.com:10605/devtools/page/ABC', 10605), false);
+  assert.equal(isAntigravityChatPageUrl('https://127.0.0.1:10608/c/123'), true);
+  assert.equal(isAntigravityChatPageUrl('https://example.com/c/123'), false);
 });

@@ -1,6 +1,6 @@
 {
   "name": "antigravity-dock-plugins-community.agy-custom-image",
-  "version": "1.0.4",
+  "version": "1.1.1",
   "description": "Custom image generation plugin for Antigravity supporting mainstream official APIs, third-party relays, auto model discovery, and default model selection.",
   "type": "module",
   "main": "index.mjs",

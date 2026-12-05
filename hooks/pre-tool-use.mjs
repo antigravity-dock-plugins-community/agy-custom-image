@@ -38,9 +38,10 @@ export function evaluatePreToolUse(payload, settingsPath = resolveSettingsPath()
 
   const settings = readJsonSafe(settingsPath, {});
   const enabled = settings?.enabled !== false;
+  const activeChannel = String(settings?.activeChannel || 'custom').trim().toLowerCase();
   const intercept = settings?.interceptBuiltinImageGen !== false;
 
-  if (!enabled || !intercept) {
+  if (!enabled || activeChannel === 'builtin' || !intercept) {
     return { decision: 'allow' };
   }
 

@@ -1,5 +1,52 @@
 # Maintenance Log
 
+## [v1.1.1] - 2026-12-06 00:47
+
+### Summary
+- 修复快捷切换菜单展示过多语言模型与未拉取占位模型的问题：仅保留接口列表内识别为生图能力的模型（及当前正在使用的自定义模型），自动隐藏纯文本/语言模型与多余占位模型。
+- 全面升级视觉与质感：
+  - 输入框底栏触发按钮与弹窗厂商/模型列表统一更换为对应厂商矢量品牌图标（Google 四色星芒、OpenAI 花瓣标、阿里通义标、xAI、Flux、字节跳动等）；
+  - 输入框下方触发按钮增加圆形端点胶囊描边与微投影层次感；
+  - 底部「生成质量 / 清晰度档位」滑动条全面复用 Obsidian Prism Lite 同款星云流光能量滑条（蓝紫渐变轨道、22 颗黄金比星尘粒子、刻度点与光晕值闪烁，GPL-3.0 协议兼容适配）。
+- 修复调节滑条时整个菜单会重新渲染闪烁的问题，并改为在二级菜单或搜索列表选完模型后保持弹窗常开，方便连续调节下方的质量/清晰度滑条与画面比例。
+
+### Files Changed
+- `lib/model-vendors.mjs` — 严格过滤仅展示 API 拉取列表内的生图模型，清理未拉取的占位模型，新增 `activeVendorId` 与 `vendorId` 标识。
+- `lib/chat-switcher-ui.mjs` — 替换全部品牌矢量图标、为触发胶囊按钮增加圆角描边、移植 Obsidian Prism Lite 星云星尘滑动条与拖动手感、改为就地无闪烁刷新并在选模型后保持弹窗开启。
+- `agy-plugin.json`, `package.json`, `native/plugin.json`, `index.mjs`, `README.md` — 同步版本号至 `1.1.1`。
+- `test/plugin.test.mjs` — 强化过滤纯文本/语言模型及 `activeVendorId` 的单测断言。
+
+### Verification
+- `node --test test\*.test.mjs` -> 15/15 项测试全部通过。
+- `node scripts\package.mjs` -> 成功构建 `dist\antigravity-dock-plugins-community.agy-custom-image-v1.1.1.zip`（90514 字节，19 个文件）。
+- `node "d:\Documents\codex\agy plugins mannager\scripts\scan-plugin.mjs" dist\antigravity-dock-plugins-community.agy-custom-image-v1.1.1.zip` -> 安全扫描通过（无高风险阻断项）。
+- 使用用户真实 `settings.json` 校验 `buildChatSwitcherSnapshot` -> 仅展示 21 个生图模型（OpenAI 7、Google 7、阿里/通义 5、xAI 1、其他厂商 1），全部语言模型已过滤。
+
+## [v1.1.0] - 2026-12-06 00:35
+
+### Summary
+- 新增对话输入框底栏「生图模型快捷切换」界面挂件：紧挨原生「模型」选择按钮右侧渲染独立自适应胶囊按钮，完全隔离于原文字模型弹窗之外，天然兼容各类 UI 美化插件及亮/暗/毛玻璃主题。
+- 点击弹出专属生图切换卡片：顶部固定「AGY 自带 · Nano Banana 2.1」（点选后即时切换为内置通道并同步放行 `PreToolUse` / 引导 MCP 切至内置生图，无需重启）；中间按厂商（OpenAI、Google、Flux、字节跳动、阿里通义、xAI、Midjourney 等）分类展示全部接入模型，鼠标悬浮即展开二级模型子菜单（支持“全部/仅生图”过滤与关键词搜索）。
+- 弹窗底部配备跟随当前模型智能联动的滑动条（OpenAI/GPT 图像模型默认联动「生成质量：自动 / 低 / 中 / 高」，Gemini/Flux/其他模型默认联动「清晰度档位：自动 / 1K / 2K / 4K」，并支持一键切换调节维度与快捷比例），选中自带通道时自动显示系统托管状态。
+- 优化 Windows 下 `--stop` 停止链路：通过本地安全密钥调用 `/api/shutdown` 完成优雅退出，确保停用插件时同步卸载界面挂件与页面注入脚本。
+
+### Files Changed
+- `lib/model-vendors.mjs` — 新增模型厂商自动归类、联动滑条描述与脱敏 UI 快照构建模块。
+- `lib/chat-switcher-ui.mjs` — 新增纯原生 Shadow DOM 快捷切换按钮与自适应磨砂/实体弹窗前端组件。
+- `lib/cdp-bridge.mjs` — 新增轻量本地 CDP 桥接器（基于 `DevToolsActivePort`、原生 `WebSocket` 与 `Runtime.addBinding`，不轮询 `powershell.exe`）。
+- `lib/settings-store.mjs` — 新增 `activeChannel`（`custom` / `builtin`）与 `showChatModelSwitcher` 配置字段及规范化逻辑。
+- `index.mjs` — 接入 `CdpUiBridge`、`applyChatUiAction` 实时持久化广播、`/api/shutdown` 优雅退出及 `/health` 的 `cdpPort` / `attachedPages` 状态上报。
+- `hooks/pre-tool-use.mjs`, `scripts/mcp-server.mjs`, `native/rules/AGENTS.md` — 支持在选定 `builtin` 通道时免重启直通自带 Nano Banana 2.1，并在切回自定义模型后立即恢复接管。
+- `settings.html` — 在总览区增加「在对话输入框旁显示生图模型切换按钮」与「当前生效的生图通道」配置项。
+- `agy-plugin.json`, `package.json`, `native/plugin.json`, `README.md` — 同步版本号至 `1.1.0` 并更新功能说明。
+- `test/plugin.test.mjs` — 补充厂商分组、联动滑条、自带/自定义切换联动、JS 语法与 CDP URL 校验单测。
+
+### Verification
+- `node --test test\*.test.mjs` -> 15/15 项测试全部通过。
+- `node scripts\package.mjs` -> 成功构建 `dist\antigravity-dock-plugins-community.agy-custom-image-v1.1.0.zip`。
+- `node "d:\Documents\codex\agy plugins mannager\scripts\scan-plugin.mjs" dist\antigravity-dock-plugins-community.agy-custom-image-v1.1.0.zip` -> 安全扫描通过（无高风险阻断项）。
+- 本地隔离环境变量临时拉起守护进程与 `--stop` 实测 -> `/health` 正常返回 `attachedPages: 1`，弹窗卡片与悬浮二级菜单与原生模型栏同排对齐渲染，`Esc` 关闭及 `--stop` 后页面 DOM 残留归零。
+
 ## [v1.0.4] - 2026-12-05 23:48
 
 ### Summary

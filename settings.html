@@ -356,12 +356,34 @@
     <div class="row">
       <div class="row-info">
         <div class="label">拦截 AGY 自带生图（推荐开启）</div>
-        <div class="hint">开启后，让 AI 画图时会优先走你选好的自定义模型，避免误扣官方自带额度；需要用自带功能时可随时关掉。</div>
+        <div class="hint">开启后，让 AI 画图时会优先走你选好的自定义模型，避免误扣官方自带额度；需要用自带功能时可直接在对话栏切到 Nano Banana 2.1。</div>
       </div>
       <label class="switch">
         <input id="chkIntercept" type="checkbox" />
         <span class="slider"></span>
       </label>
+    </div>
+
+    <div class="row">
+      <div class="row-info">
+        <div class="label">在对话输入框旁显示生图模型切换按钮</div>
+        <div class="hint">在原本的模型按钮旁边加上独立的生图模型快捷切换菜单，支持按厂商分类悬浮选模型、联动滑条调质量/清晰度，以及一键切到自带 Nano Banana 2.1，兼容所有 UI 美化插件。</div>
+      </div>
+      <label class="switch">
+        <input id="chkShowChatSwitcher" type="checkbox" />
+        <span class="slider"></span>
+      </label>
+    </div>
+
+    <div class="row">
+      <div class="row-info">
+        <div class="label">当前生效的生图通道</div>
+        <div class="hint">也可以直接点击 Antigravity 对话输入框旁的生图按钮随时秒切，无需重启。</div>
+      </div>
+      <select id="selActiveChannel" style="width:auto;min-width:210px;">
+        <option value="custom">自定义接口 / 中转站模型</option>
+        <option value="builtin">AGY 自带 · Nano Banana 2.1</option>
+      </select>
     </div>
   </div>
 
@@ -646,6 +668,8 @@
     return {
       enabled: true,
       interceptBuiltinImageGen: true,
+      showChatModelSwitcher: true,
+      activeChannel: 'custom',
       defaultProfileId: 'default-relay',
       defaultModel: 'gpt-image-1',
       defaultAspectRatio: 'auto',
@@ -718,6 +742,8 @@
       ...src,
       enabled: src.enabled !== false,
       interceptBuiltinImageGen: src.interceptBuiltinImageGen !== false,
+      showChatModelSwitcher: src.showChatModelSwitcher !== false,
+      activeChannel: src.activeChannel === 'builtin' ? 'builtin' : 'custom',
       defaultProfileId: defaultProfile.id,
       defaultModel: String(src.defaultModel || defaultProfile.defaultModel || ''),
       profiles,
@@ -786,6 +812,8 @@
 
     currentSettings.enabled = $('chkEnabled').checked;
     currentSettings.interceptBuiltinImageGen = $('chkIntercept').checked;
+    currentSettings.showChatModelSwitcher = $('chkShowChatSwitcher').checked;
+    currentSettings.activeChannel = $('selActiveChannel').value === 'builtin' ? 'builtin' : 'custom';
     currentSettings.defaultAspectRatio = $('selAspectRatio').value;
     currentSettings.defaultSize = getSelectedSizeValue();
     currentSettings.defaultQuality = $('selQuality').value;
@@ -801,7 +829,10 @@
     const defProfile = currentSettings.profiles.find((p) => p.id === currentSettings.defaultProfileId) || currentSettings.profiles[0];
     const modelName = defProfile?.defaultModel || currentSettings.defaultModel || '';
     const summaryEl = $('activeSummaryBadge');
-    if (modelName) {
+    if (currentSettings.activeChannel === 'builtin') {
+      summaryEl.textContent = '当前通道：AGY 自带 Nano Banana 2.1';
+      summaryEl.className = 'badge ok';
+    } else if (modelName) {
       summaryEl.textContent = `当前默认：${defProfile.name} · ${modelName}`;
       summaryEl.className = 'badge ok';
     } else {
@@ -935,6 +966,8 @@
   function renderAll() {
     $('chkEnabled').checked = currentSettings.enabled !== false;
     $('chkIntercept').checked = currentSettings.interceptBuiltinImageGen !== false;
+    $('chkShowChatSwitcher').checked = currentSettings.showChatModelSwitcher !== false;
+    $('selActiveChannel').value = currentSettings.activeChannel === 'builtin' ? 'builtin' : 'custom';
     $('selAspectRatio').value = currentSettings.defaultAspectRatio || 'auto';
     const rawSize = String(currentSettings.defaultSize || 'auto').trim();
     if (['auto', '1K', '2K', '4K'].includes(rawSize)) {
@@ -1298,6 +1331,7 @@
   $('btnSetDefaultProfile').addEventListener('click', () => {
     syncFormToEditingProfile();
     const p = getEditingProfile();
+    currentSettings.activeChannel = 'custom';
     currentSettings.defaultProfileId = p.id;
     if (p.defaultModel) currentSettings.defaultModel = p.defaultModel;
     renderAll();
@@ -1320,10 +1354,16 @@
       return;
     }
     p.defaultModel = m;
+    currentSettings.activeChannel = 'custom';
     currentSettings.defaultProfileId = p.id;
     currentSettings.defaultModel = m;
     renderAll();
     toast(`已设为全局默认模型：${m}`, 'ok');
+  });
+
+  $('selActiveChannel').addEventListener('change', () => {
+    currentSettings.activeChannel = $('selActiveChannel').value === 'builtin' ? 'builtin' : 'custom';
+    renderSummaryBadges();
   });
 
   $('selAspectRatio').addEventListener('change', renderLinkedSizePreview);

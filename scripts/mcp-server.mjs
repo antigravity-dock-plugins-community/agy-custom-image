@@ -102,6 +102,14 @@ export async function executeTool(name, args = {}, { settingsPath = SETTINGS_PAT
   }
 
   if (name === 'generate_image') {
+    const explicitModel = String(args.model || '').trim();
+    const explicitProfile = String(args.profileId || '').trim();
+    if (settings.activeChannel === 'builtin' && !explicitModel && !explicitProfile) {
+      throw new Error(
+        '用户当前已在快捷切换栏将默认生图通道设为「AGY 自带 · Nano Banana 2.1」。请不要调用外部自定义生图，立即改用内置 image-generator 子代理完成本次生图。',
+      );
+    }
+
     const { profile, model } = resolveActiveConfig(settings, {
       profileId: args.profileId,
       model: args.model,

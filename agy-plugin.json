@@ -2,9 +2,9 @@
   "schemaVersion": 1,
   "id": "antigravity-dock-plugins-community.agy-custom-image",
   "name": "AGY 自定义生图模型",
-  "version": "1.0.4",
+  "version": "1.1.1",
   "author": "HaoAn",
-  "description": "为 Antigravity 接入自定义生图与改图接口：支持主流官方 API Key 与第三方中转站，可在管理页自动拉取模型列表、设定默认模型并一键测试生图。",
+  "description": "为 Antigravity 接入自定义生图与改图接口：支持在对话模型栏旁一键切换自定义生图模型或自带 Nano Banana 2.1，按厂商悬浮浏览模型、滑条联动画质/清晰度与比例，并支持主流官方 API 与中转站自动拉取模型。",
   "categories": [
     "utility"
   ],

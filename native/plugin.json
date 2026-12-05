@@ -2,6 +2,6 @@
   "name": "agy-custom-image",
   "displayName": "AGY 自定义生图模型",
   "description": "使用自定义官方或中转站生图模型进行画图与改图。",
-  "version": "1.0.4",
+  "version": "1.1.1",
   "author": "HaoAn"
 }

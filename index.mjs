@@ -3,14 +3,19 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { CdpUiBridge } from './lib/cdp-bridge.mjs';
 import { generateImagesWithProfile } from './lib/image-client.mjs';
+import { buildChatSwitcherSnapshot } from './lib/model-vendors.mjs';
 import { fetchModelsFromProvider } from './lib/providers.mjs';
 import {
   DEFAULT_HEALTH_PORT,
   PLUGIN_ID,
+  VALID_ASPECT_RATIOS,
+  VALID_QUALITIES,
   ensureLocalBridgeKey,
   loadSettings,
   normalizeProfile,
+  normalizeSettings,
   readJsonSafe,
   resolveDataDir,
   resolveNativePluginDir,
@@ -35,9 +40,72 @@ function logError(msg) {
 function loadManifest(manifestPath = MANIFEST_PATH) {
   return readJsonSafe(manifestPath, {
     id: PLUGIN_ID,
-    version: '1.0.4',
+    version: '1.1.1',
     healthUrl: `http://127.0.0.1:${DEFAULT_HEALTH_PORT}/health`,
   });
+}
+
+function resolveRequestedCdpPort() {
+  const idx = process.argv.indexOf('--cdp-port');
+  const raw = process.env.AGY_CUSTOM_IMAGE_CDP_PORT || (idx >= 0 ? process.argv[idx + 1] : '');
+  if (!raw || raw === '{CDP_PORT}') return null;
+  const n = Number(raw);
+  return Number.isInteger(n) && n > 0 && n <= 65535 ? n : null;
+}
+
+export function applyChatUiAction({ settingsPath = resolveSettingsPath(PLUGIN_ROOT), action = {} } = {}) {
+  const current = ensureLocalBridgeKey(settingsPath);
+  const draft = structuredClone(current);
+  const type = String(action?.type || '').trim();
+  let changed = false;
+
+  if (type === 'select-builtin') {
+    draft.activeChannel = 'builtin';
+    changed = true;
+  } else if (type === 'select-model') {
+    const modelId = String(action?.modelId || '').trim();
+    const profileId = String(action?.profileId || '').trim();
+    if (modelId) {
+      const targetProfile = profileId
+        ? draft.profiles.find((p) => p.id === profileId)
+        : draft.profiles.find((p) => p.id === draft.defaultProfileId) || draft.profiles[0];
+      if (targetProfile) {
+        draft.activeChannel = 'custom';
+        draft.defaultProfileId = targetProfile.id;
+        draft.defaultModel = modelId;
+        targetProfile.defaultModel = modelId;
+        changed = true;
+      }
+    }
+  } else if (type === 'set-quality') {
+    const q = String(action?.value || '').trim().toLowerCase();
+    if (VALID_QUALITIES.has(q)) {
+      draft.defaultQuality = q;
+      changed = true;
+    }
+  } else if (type === 'set-size') {
+    const s = String(action?.value || '').trim();
+    if (s) {
+      draft.defaultSize = s;
+      changed = true;
+    }
+  } else if (type === 'set-aspect-ratio') {
+    const r = String(action?.value || '').trim();
+    if (VALID_ASPECT_RATIOS.has(r)) {
+      draft.defaultAspectRatio = r;
+      changed = true;
+    }
+  }
+
+  const next = normalizeSettings(draft);
+  if (changed) {
+    writeJsonAtomic(settingsPath, next);
+  }
+  return {
+    updated: changed,
+    settings: next,
+    snapshot: buildChatSwitcherSnapshot(next),
+  };
 }
 
 function isPidAlive(pid) {
@@ -178,7 +246,7 @@ export function syncNativeBundle({
     path.join(nativeDir, MANAGED_MARKER),
     {
       managedBy: manifest.id || PLUGIN_ID,
-      version: manifest.version || '1.0.4',
+      version: manifest.version || '1.1.1',
       updatedAt: new Date().toISOString(),
     },
     { mode: 0o644 },
@@ -260,22 +328,51 @@ async function checkAntigravityBridgeRunning() {
 
 export async function handleStop({
   pidFilePath = PID_FILE_PATH,
+  settingsPath = resolveSettingsPath(PLUGIN_ROOT),
   nativeDir = resolveNativePluginDir(),
 } = {}) {
-  const pid = readLivePid(pidFilePath);
-  if (pid && pid !== process.pid) {
+  const pidInfo = readJsonSafe(pidFilePath, null);
+  const pid = Number(pidInfo?.pid || 0);
+  const port = Number(process.env.AGY_CUSTOM_IMAGE_PORT || pidInfo?.port || DEFAULT_HEALTH_PORT);
+  const settings = readJsonSafe(settingsPath, {});
+  const bridgeKey = typeof settings?.localBridgeKey === 'string' ? settings.localBridgeKey.trim() : '';
+
+  let gracefulStopped = false;
+  if (Number.isInteger(port) && port > 0 && port <= 65535 && bridgeKey) {
     try {
-      process.kill(pid, 'SIGTERM');
-      logInfo(`Sent SIGTERM to daemon (pid=${pid}).`);
-      const deadline = Date.now() + 4000;
-      while (Date.now() < deadline && isPidAlive(pid)) {
-        await new Promise((r) => setTimeout(r, 100));
+      const res = await fetch(`http://127.0.0.1:${port}/api/shutdown`, {
+        method: 'POST',
+        headers: { 'X-AGY-Bridge-Key': bridgeKey },
+        signal: AbortSignal.timeout(2500),
+      });
+      if (res.ok) {
+        gracefulStopped = true;
+        const deadline = Date.now() + 3000;
+        while (Date.now() < deadline && pid && isPidAlive(pid)) {
+          await new Promise((r) => setTimeout(r, 80));
+        }
       }
-    } catch (err) {
-      logError(`Failed to stop pid=${pid}: ${err?.message || err}`);
+    } catch {}
+  }
+
+  if (!gracefulStopped) {
+    const livePid = isPidAlive(pid) ? pid : 0;
+    if (livePid && livePid !== process.pid) {
+      try {
+        process.kill(livePid, 'SIGTERM');
+        logInfo(`Sent SIGTERM to daemon (pid=${livePid}).`);
+        const deadline = Date.now() + 4000;
+        while (Date.now() < deadline && isPidAlive(livePid)) {
+          await new Promise((r) => setTimeout(r, 100));
+        }
+      } catch (err) {
+        logError(`Failed to stop pid=${livePid}: ${err?.message || err}`);
+      }
+    } else {
+      logInfo('No active plugin daemon found.');
     }
   } else {
-    logInfo('No active plugin daemon found.');
+    logInfo(`Daemon shut down gracefully via /api/shutdown (pid=${pid || 'unknown'}).`);
   }
   removeQuiet(pidFilePath);
   cleanupNativeBundle(nativeDir);
@@ -285,6 +382,8 @@ export function createPluginHttpServer({
   manifest,
   settingsPath,
   getState,
+  getCdpStatus = () => ({ cdpPort: null, attachedPages: 0 }),
+  onShutdown = null,
 } = {}) {
   return http.createServer(async (req, res) => {
     try {
@@ -302,13 +401,18 @@ export function createPluginHttpServer({
 
       if (req.method === 'GET' && reqUrl.pathname === '/health') {
         const current = getState();
+        const cdp = getCdpStatus();
         sendJson(res, 200, {
           ok: true,
           service: manifest.id || PLUGIN_ID,
-          version: manifest.version || '1.0.4',
+          version: manifest.version || '1.1.1',
           mode: 'node-companion',
+          cdpPort: cdp.cdpPort,
+          attachedPages: cdp.attachedPages,
           synced: current.synced,
           enabled: current.settings.enabled,
+          activeChannel: current.settings.activeChannel,
+          showChatModelSwitcher: current.settings.showChatModelSwitcher,
           interceptBuiltinImageGen: current.settings.interceptBuiltinImageGen,
           defaultProfileId: current.settings.defaultProfileId,
           defaultModel: current.settings.defaultModel,
@@ -322,6 +426,14 @@ export function createPluginHttpServer({
         const bridgeKey = req.headers['x-agy-bridge-key'];
         if (!latestSettings.localBridgeKey || !safeEqual(bridgeKey, latestSettings.localBridgeKey)) {
           sendJson(res, 401, { ok: false, error: '本地安全校验失败，请刷新插件设置页后重试。' });
+          return;
+        }
+
+        if (req.method === 'POST' && reqUrl.pathname === '/api/shutdown') {
+          sendJson(res, 200, { ok: true });
+          if (typeof onShutdown === 'function') {
+            setTimeout(() => { void onShutdown(); }, 10);
+          }
           return;
         }
 
@@ -389,19 +501,6 @@ export async function startDaemon() {
   const dataDir = resolveDataDir(PLUGIN_ROOT);
   const initialSettings = ensureLocalBridgeKey(settingsPath);
 
-  writeJsonAtomic(PID_FILE_PATH, { pid: process.pid, startedAt: new Date().toISOString() });
-
-  let state = syncNativeBundle({
-    pluginRoot: PLUGIN_ROOT,
-    nativeDir,
-    settingsPath,
-    dataDir,
-    settings: initialSettings,
-    manifest,
-  });
-  let lastSettingsSig = getFileSignature(settingsPath);
-  let shuttingDown = false;
-
   const healthPort = (() => {
     const envPort = Number(process.env.AGY_CUSTOM_IMAGE_PORT || 0);
     if (Number.isInteger(envPort) && envPort > 0 && envPort <= 65535) return envPort;
@@ -413,11 +512,73 @@ export async function startDaemon() {
     }
   })();
 
-  const server = createPluginHttpServer({
+  writeJsonAtomic(PID_FILE_PATH, { pid: process.pid, port: healthPort, startedAt: new Date().toISOString() });
+
+  let state = syncNativeBundle({
+    pluginRoot: PLUGIN_ROOT,
+    nativeDir,
+    settingsPath,
+    dataDir,
+    settings: initialSettings,
+    manifest,
+  });
+  let lastSettingsSig = getFileSignature(settingsPath);
+  let shuttingDown = false;
+  let cdpBridge = null;
+
+  let pollTimer = null;
+  let server = null;
+  const shutdown = async () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    if (pollTimer) clearInterval(pollTimer);
+    try {
+      await cdpBridge?.close();
+    } catch (err) {
+      logError(`CDP bridge cleanup error: ${err?.message || err}`);
+    }
+    try {
+      cleanupNativeBundle(nativeDir);
+    } catch (err) {
+      logError(`Cleanup error on shutdown: ${err?.message || err}`);
+    }
+    removeQuiet(PID_FILE_PATH);
+    if (server) {
+      server.close(() => process.exit(0));
+    }
+    setTimeout(() => process.exit(0), 500).unref();
+  };
+
+  server = createPluginHttpServer({
     manifest,
     settingsPath,
     getState: () => state,
+    getCdpStatus: () => ({
+      cdpPort: cdpBridge?.port ?? null,
+      attachedPages: cdpBridge?.attachedPages ?? 0,
+    }),
+    onShutdown: shutdown,
   });
+
+  cdpBridge = new CdpUiBridge({
+    requestedPort: resolveRequestedCdpPort(),
+    getSnapshot: () => buildChatSwitcherSnapshot(state.settings),
+    onAction: async (action) => {
+      const res = applyChatUiAction({ settingsPath, action });
+      if (res.updated) {
+        lastSettingsSig = getFileSignature(settingsPath);
+        state = {
+          ...state,
+          settings: res.settings,
+        };
+        logInfo(`Chat switcher action "${action?.type}" applied (channel=${res.settings.activeChannel}, model=${res.settings.defaultModel}, quality=${res.settings.defaultQuality}, size=${res.settings.defaultSize}, ratio=${res.settings.defaultAspectRatio}).`);
+        await cdpBridge.broadcastState(res.snapshot);
+      }
+    },
+    onLog: logInfo,
+    onError: logError,
+  });
+  cdpBridge.start();
 
   server.on('error', (err) => {
     logError(`HTTP server error on port ${healthPort}: ${err?.message || err}`);
@@ -425,21 +586,6 @@ export async function startDaemon() {
   server.listen(healthPort, '127.0.0.1', () => {
     logInfo(`HTTP endpoint ready at http://127.0.0.1:${healthPort}/health`);
   });
-
-  let pollTimer = null;
-  const shutdown = () => {
-    if (shuttingDown) return;
-    shuttingDown = true;
-    if (pollTimer) clearInterval(pollTimer);
-    try {
-      cleanupNativeBundle(nativeDir);
-    } catch (err) {
-      logError(`Cleanup error on shutdown: ${err?.message || err}`);
-    }
-    removeQuiet(PID_FILE_PATH);
-    server.close(() => process.exit(0));
-    setTimeout(() => process.exit(0), 500).unref();
-  };
 
   pollTimer = setInterval(async () => {
     if (shuttingDown) return;
@@ -456,7 +602,8 @@ export async function startDaemon() {
           settings: nextSettings,
           manifest,
         });
-        logInfo(`Reloaded settings and synced native bundle (enabled=${state.settings.enabled}, defaultModel=${state.settings.defaultModel}).`);
+        await cdpBridge?.broadcastState(buildChatSwitcherSnapshot(state.settings));
+        logInfo(`Reloaded settings and synced native bundle (enabled=${state.settings.enabled}, channel=${state.settings.activeChannel}, defaultModel=${state.settings.defaultModel}).`);
       } catch (err) {
         logError(`Settings reload failed: ${err?.message || err}`);
       }
