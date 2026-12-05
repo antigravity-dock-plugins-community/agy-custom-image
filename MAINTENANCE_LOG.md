@@ -1,5 +1,24 @@
 # Maintenance Log
 
+## [v1.1.2] - 2026-12-06 01:16
+
+### Summary
+- 修复生成 4K 大分辨率图片（如 `3840×2160`、超过 20 MB 的 PNG）时，MCP 工具将超大 Base64 原图直接内联进 JSON-RPC 回传消息导致 Antigravity 通道断联报错的问题。
+- 优化 `LINKED_SIZE_MATRIX` 中 `4K` 档位标准像素规格（`16:9 -> 3840x2160`、`9:16 -> 2160x3840`、`1:1 -> 2880x2880` 等），并在服务端拒绝 `4K` 尺寸时改为逐级阶梯回退（`4K -> 2K -> OpenAI 标准尺寸`），避免直接跳降到最低标准分辨率。
+- 在工具返回的 `savedFiles` 摘要中自动解析并附带实际出图宽高 `width` / `height`。
+
+### Files Changed
+- `scripts/mcp-server.mjs` — 增加内联图像编码阈值保护（`1.5 MB` 以内保留内联预览，大图仅保留磁盘路径与尺寸信息避免撑爆通道），同步 `serverInfo.version` 至 `1.1.2`。
+- `lib/image-client.mjs` — 新增 `readImageDimensions`（支持 PNG/JPEG/WebP/GIF）、`stepDownOpenAISize`（`4K -> 2K -> 标准尺寸` 阶梯回退）并更新 `LINKED_SIZE_MATRIX` `4K` 预设像素。
+- `settings.html` — 同步 `LINKED_SIZE_MATRIX` 的 `4K` 像素实时预览数值。
+- `agy-plugin.json`, `package.json`, `native/plugin.json`, `index.mjs`, `README.md` — 同步版本号至 `1.1.2`。
+- `test/plugin.test.mjs` — 更新 `4K` 联动尺寸断言，新增 `stepDownOpenAISize`、`readImageDimensions` 与 4K 大图跳过超长内联编码的单测。
+
+### Verification
+- `node --test test\*.test.mjs` -> 16/16 项测试全部通过。
+- `node scripts\package.mjs` -> 成功构建 `dist\antigravity-dock-plugins-community.agy-custom-image-v1.1.2.zip`。
+- `node "d:\Documents\codex\agy plugins mannager\scripts\scan-plugin.mjs" dist\antigravity-dock-plugins-community.agy-custom-image-v1.1.2.zip` -> 安全扫描通过（无高风险阻断项）。
+
 ## [v1.1.1] - 2026-12-06 00:47
 
 ### Summary

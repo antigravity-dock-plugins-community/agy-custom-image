@@ -12,7 +12,9 @@ import { buildInjectedScriptSource } from '../lib/chat-switcher-ui.mjs';
 import {
   appendAspectRatioHintToPrompt,
   generateImagesWithProfile,
+  readImageDimensions,
   resolveLinkedPixelSize,
+  stepDownOpenAISize,
 } from '../lib/image-client.mjs';
 import { buildChatSwitcherSnapshot, classifyModelVendor, resolveSliderDescriptor } from '../lib/model-vendors.mjs';
 import { buildEndpointUrl, fetchModelsFromProvider, normalizeBaseUrl, parseModelsResponse } from '../lib/providers.mjs';
@@ -655,9 +657,19 @@ test('aspect ratio and resolution linkage calculates exact pixels, steps down cl
   assert.equal(resolveLinkedPixelSize('1:1', '2K'), '2048x2048');
   assert.equal(resolveLinkedPixelSize('1:2', '2K'), '2048x4096');
   assert.equal(resolveLinkedPixelSize('9:16', '2K'), '1440x2560');
-  assert.equal(resolveLinkedPixelSize('9:16', '4K'), '2304x4096');
+  assert.equal(resolveLinkedPixelSize('1:1', '4K'), '2880x2880');
+  assert.equal(resolveLinkedPixelSize('16:9', '4K'), '3840x2160');
+  assert.equal(resolveLinkedPixelSize('9:16', '4K'), '2160x3840');
   assert.equal(resolveLinkedPixelSize('16:9', '1K'), '1280x720');
   assert.equal(resolveLinkedPixelSize('9:16', '1080x1920'), '1080x1920');
+
+  // Step-down order: 4K -> 2K -> OpenAI standard -> empty
+  assert.equal(stepDownOpenAISize('2160x3840', '9:16'), '1440x2560');
+  assert.equal(stepDownOpenAISize('1440x2560', '9:16'), '1024x1536');
+  assert.equal(stepDownOpenAISize('1024x1536', '9:16'), '');
+  assert.equal(stepDownOpenAISize('3840x2160', '16:9'), '2560x1440');
+  assert.equal(stepDownOpenAISize('2560x1440', '16:9'), '1536x1024');
+  assert.deepEqual(readImageDimensions(TINY_PNG_BUF), { width: 1, height: 1 });
 
   assert.equal(
     appendAspectRatioHintToPrompt('A fresh poster with Chinese title "最美安医er"', '9:16'),
@@ -862,4 +874,48 @@ test('chat switcher actions update activeChannel, pre-tool-use, and mcp-server l
   assert.equal(isValidLocalDebuggerUrl('ws://evil.com:10605/devtools/page/ABC', 10605), false);
   assert.equal(isAntigravityChatPageUrl('https://127.0.0.1:10608/c/123'), true);
   assert.equal(isAntigravityChatPageUrl('https://example.com/c/123'), false);
+});
+
+test('MCP executeTool omits huge base64 frames (>1.5MB) so stdio JSON-RPC never overflows on 4K images', async () => {
+  const settingsPath = path.join(tempDir, 'big-mcp-settings.json');
+  const outDir = path.join(tempDir, 'big-mcp-out');
+  writeJsonAtomic(settingsPath, {
+    enabled: true,
+    interceptBuiltinImageGen: false,
+    defaultProfileId: 'relay',
+    defaultModel: 'big-4k-model',
+    defaultOutputDir: outDir,
+    profiles: [
+      {
+        id: 'relay',
+        name: 'BigRelay',
+        protocol: 'openai-images',
+        baseUrl: 'https://big.local/v1',
+        apiKey: 'test-key',
+        defaultModel: 'big-4k-model',
+      },
+    ],
+  });
+
+  // Construct valid 3840x2160 PNG signature header padded with >1.2MB bytes (~1.6MB base64)
+  const fake4kPng = Buffer.alloc(1_250_000, 0);
+  TINY_PNG_BUF.copy(fake4kPng, 0);
+  fake4kPng.writeUInt32BE(3840, 16);
+  fake4kPng.writeUInt32BE(2160, 20);
+  const bigB64 = fake4kPng.toString('base64');
+
+  const bigFetch = async () => new Response(
+    JSON.stringify({ data: [{ b64_json: bigB64 }] }),
+    { status: 200, headers: { 'Content-Type': 'application/json' } },
+  );
+
+  const res = await executeTool('generate_image', { prompt: '4k test' }, { settingsPath, fetchImpl: bigFetch });
+  assert.equal(res.isError, false);
+  assert.equal(res.content.length, 1);
+  assert.equal(res.content[0].type, 'text');
+  const summary = JSON.parse(res.content[0].text);
+  assert.equal(summary.inlinePreviewOmitted, true);
+  assert.equal(summary.savedFiles[0].width, 3840);
+  assert.equal(summary.savedFiles[0].height, 2160);
+  assert.equal(fs.existsSync(summary.savedFiles[0].filePath), true);
 });

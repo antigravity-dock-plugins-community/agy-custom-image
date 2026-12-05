@@ -40,7 +40,7 @@ function logError(msg) {
 function loadManifest(manifestPath = MANIFEST_PATH) {
   return readJsonSafe(manifestPath, {
     id: PLUGIN_ID,
-    version: '1.1.1',
+    version: '1.1.2',
     healthUrl: `http://127.0.0.1:${DEFAULT_HEALTH_PORT}/health`,
   });
 }
@@ -246,7 +246,7 @@ export function syncNativeBundle({
     path.join(nativeDir, MANAGED_MARKER),
     {
       managedBy: manifest.id || PLUGIN_ID,
-      version: manifest.version || '1.1.1',
+      version: manifest.version || '1.1.2',
       updatedAt: new Date().toISOString(),
     },
     { mode: 0o644 },
@@ -405,7 +405,7 @@ export function createPluginHttpServer({
         sendJson(res, 200, {
           ok: true,
           service: manifest.id || PLUGIN_ID,
-          version: manifest.version || '1.1.1',
+          version: manifest.version || '1.1.2',
           mode: 'node-companion',
           cdpPort: cdp.cdpPort,
           attachedPages: cdp.attachedPages,

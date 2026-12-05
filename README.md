@@ -28,7 +28,7 @@
 
 ## 使用方法
 
-1. 将插件包 `antigravity-dock-plugins-community.agy-custom-image-v1.1.1.zip` 拖入 **AGY Dock → 我的插件** 完成安装并开启。
+1. 将插件包 `antigravity-dock-plugins-community.agy-custom-image-v1.1.2.zip` 拖入 **AGY Dock → 我的插件** 完成安装并开启。
 2. 点击插件右侧 **「管理 → 插件设置」**：
    - 选择或套用预设平台模板，填入你的 **接口地址** 与 **API Key**。
    - 点击 **「自动获取模型列表」**，从列表点选（或手动填写）你喜欢的模型，点 **「设为全局默认」**，最后点 **「保存全部设置」**。

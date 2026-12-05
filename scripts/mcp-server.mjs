@@ -133,6 +133,31 @@ export async function executeTool(name, args = {}, { settingsPath = SETTINGS_PAT
       fetchImpl,
     });
 
+const MAX_INLINE_MCP_IMAGE_BASE64_CHARS = 1_500_000;
+
+    let inlineChars = 0;
+    const content = [
+      {
+        type: 'text',
+        text: '',
+      },
+    ];
+    let omittedInlinePreview = false;
+
+    for (const img of result.images) {
+      const b64Len = img.base64 ? img.base64.length : 0;
+      if (b64Len > 0 && inlineChars + b64Len <= MAX_INLINE_MCP_IMAGE_BASE64_CHARS) {
+        inlineChars += b64Len;
+        content.push({
+          type: 'image',
+          data: img.base64,
+          mimeType: img.mimeType,
+        });
+      } else if (b64Len > 0) {
+        omittedInlinePreview = true;
+      }
+    }
+
     const summary = {
       ok: true,
       profileId: result.profileId,
@@ -140,27 +165,16 @@ export async function executeTool(name, args = {}, { settingsPath = SETTINGS_PAT
       protocol: result.protocol,
       model: result.model,
       textNote: result.textNote || undefined,
+      inlinePreviewOmitted: omittedInlinePreview || undefined,
       savedFiles: result.images.map((img) => ({
         filePath: img.filePath,
         mimeType: img.mimeType,
         bytes: img.bytes,
+        width: img.width || undefined,
+        height: img.height || undefined,
       })),
     };
-
-    const content = [
-      {
-        type: 'text',
-        text: JSON.stringify(summary, null, 2),
-      },
-    ];
-
-    for (const img of result.images) {
-      content.push({
-        type: 'image',
-        data: img.base64,
-        mimeType: img.mimeType,
-      });
-    }
+    content[0].text = JSON.stringify(summary, null, 2);
 
     return {
       isError: false,
@@ -196,7 +210,7 @@ async function processMessage(msg) {
         result: {
           protocolVersion: params?.protocolVersion || '2024-11-05',
           capabilities: { tools: {} },
-          serverInfo: { name: 'agy-custom-image', version: '1.0.4' },
+          serverInfo: { name: 'agy-custom-image', version: '1.1.2' },
         },
       });
       return;
