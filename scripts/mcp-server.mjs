@@ -210,7 +210,7 @@ async function processMessage(msg) {
         result: {
           protocolVersion: params?.protocolVersion || '2024-11-05',
           capabilities: { tools: {} },
-          serverInfo: { name: 'agy-custom-image', version: '1.1.2' },
+          serverInfo: { name: 'agy-custom-image', version: '1.1.3' },
         },
       });
       return;

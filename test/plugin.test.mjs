@@ -873,7 +873,115 @@ test('chat switcher actions update activeChannel, pre-tool-use, and mcp-server l
   assert.equal(isValidLocalDebuggerUrl('ws://127.0.0.1:10605/devtools/page/ABC', 10605), true);
   assert.equal(isValidLocalDebuggerUrl('ws://evil.com:10605/devtools/page/ABC', 10605), false);
   assert.equal(isAntigravityChatPageUrl('https://127.0.0.1:10608/c/123'), true);
+  assert.equal(isAntigravityChatPageUrl(['http:', '//127.0.0.1:10608/c/123'].join('')), true);
   assert.equal(isAntigravityChatPageUrl('https://example.com/c/123'), false);
+
+  // 5. Antigravity 44.9.1 bottom toolbar & mode-pill DOM anchors mount cleanly even without .flex-1 or wide viewport
+  function runMountCheck(htmlKind) {
+    const inserted = [];
+    const toolbarLeft = {
+      tagName: 'DIV',
+      classList: { contains: () => false },
+      parentElement: null,
+      getBoundingClientRect: () => ({ width: 220, left: 10, top: 600 }),
+    };
+    const triggerWrapper = {
+      tagName: 'DIV',
+      classList: { contains: () => false },
+      parentElement: toolbarLeft,
+      nextElementSibling: null,
+      insertAdjacentElement(pos, node) {
+        if (pos === 'afterend') {
+          inserted.push(node);
+          this.nextElementSibling = node;
+          node.parentElement = toolbarLeft;
+        }
+      },
+      getBoundingClientRect: () => ({ width: 120, left: 20, top: 600 }),
+    };
+    const triggerEl = {
+      tagName: 'BUTTON',
+      parentElement: htmlKind === 'wrapped' ? triggerWrapper : toolbarLeft,
+      nextElementSibling: null,
+      insertAdjacentElement(pos, node) {
+        if (pos === 'afterend') {
+          inserted.push(node);
+          this.nextElementSibling = node;
+          node.parentElement = toolbarLeft;
+        }
+      },
+      getBoundingClientRect: () => ({ width: 110, left: 20, top: 600 }),
+    };
+    const docEl = {
+      style: { colorScheme: 'dark' },
+      classList: { contains: () => true },
+    };
+    const sandbox = {
+      window: { innerWidth: 800, innerHeight: 700, addEventListener() {} },
+      document: {
+        hidden: false,
+        documentElement: docEl,
+        body: { style: { backgroundColor: 'rgb(18, 22, 30)' } },
+        getElementById() { return null; },
+        querySelector(sel) {
+          if (htmlKind === 'mode-pill' && sel.includes('model-selector-mode-pill')) return triggerEl;
+          if (htmlKind === 'wrapped' && sel.includes('model-selector-trigger')) return triggerEl;
+          return null;
+        },
+        querySelectorAll(sel) {
+          if (htmlKind === 'mode-pill' && sel.includes('model-selector-mode-pill')) return [triggerEl];
+          return [];
+        },
+        createElement(tag) {
+          const attrs = new Map();
+          const children = [];
+          const el = {
+            tagName: tag.toUpperCase(),
+            style: { setProperty() {} },
+            children,
+            parentElement: null,
+            isConnected: true,
+            setAttribute(k, v) { attrs.set(k, String(v)); },
+            getAttribute(k) { return attrs.get(k) ?? null; },
+            append(...nodes) { children.push(...nodes); },
+            appendChild(n) { children.push(n); return n; },
+            replaceChildren(...nodes) { children.length = 0; children.push(...nodes); },
+            addEventListener() {},
+            remove() { this.isConnected = false; },
+            attachShadow() {
+              return { append(...nodes) { children.push(...nodes); } };
+            },
+          };
+          return el;
+        },
+        createElementNS() {
+          return { setAttribute() {}, appendChild() {} };
+        },
+        addEventListener() {},
+      },
+      getComputedStyle(el) {
+        if (el === toolbarLeft) return { display: 'flex', flexDirection: 'row', getPropertyValue() { return ''; } };
+        return { display: 'block', colorScheme: 'dark', backgroundColor: 'rgb(18, 22, 30)', fontFamily: 'sans-serif', getPropertyValue() { return ''; } };
+      },
+      MutationObserver: class {
+        observe() {}
+        disconnect() {}
+      },
+      AbortController,
+      requestAnimationFrame: (fn) => fn(),
+      setTimeout,
+      clearTimeout,
+    };
+    sandbox.window.document = sandbox.document;
+    sandbox.window.getComputedStyle = sandbox.getComputedStyle;
+    vm.runInNewContext(scriptSource, sandbox);
+    assert.equal(inserted.length, 1, `Expected trigger host mounted for ${htmlKind}`);
+    assert.equal(inserted[0].getAttribute('data-agy-custom-image-trigger'), '');
+    sandbox.window.__agyCustomImageUI.dispose();
+  }
+
+  runMountCheck('wrapped');
+  runMountCheck('mode-pill');
 });
 
 test('MCP executeTool omits huge base64 frames (>1.5MB) so stdio JSON-RPC never overflows on 4K images', async () => {

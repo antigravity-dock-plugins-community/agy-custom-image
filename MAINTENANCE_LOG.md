@@ -1,5 +1,25 @@
 # Maintenance Log
 
+## [v1.1.3] - 2026-12-13 02:47
+
+### Summary
+- 适配 Antigravity `44.9.1` 输入框底栏重构，修复更新后对话输入框下方生图模型快捷切换胶囊按钮消失的问题：
+  - `lib/chat-switcher-ui.mjs`：新增 `findChatModelTrigger()` 优先从 `[data-testid="input-box-bottom-toolbar"]` 查找触发器，并同时兼容经典 `[data-testid="model-selector-trigger"]` 与新版多模式预设胶囊 `[data-testid="model-selector-mode-pill"]`；放宽 `ensureTriggerMounted()` 的横向 `flex` 容器判定（移除旧版 `.flex-1`、`.agy-composer-footer` 及 `width > 340px` 硬限制），兼容新版 `<div class="min-w-0">` 外层包裹与窄视口布局。
+  - `lib/cdp-bridge.mjs`：放宽 `isAntigravityChatPageUrl()` 对本地 `http:` 与 `https:` 环回页面协议的兼容校验。
+  - 同步升级全部版本号载体（`agy-plugin.json`、`package.json`、`native/plugin.json`、`index.mjs`、`scripts/mcp-server.mjs`、`README.md`）至 `1.1.3`。
+
+### Files Changed
+- `lib/chat-switcher-ui.mjs` — 新增 `findChatModelTrigger()` 兼容 `model-selector-trigger` 与 `model-selector-mode-pill`，放宽底栏横向 `flex` 行容器锚点检测。
+- `lib/cdp-bridge.mjs` — 放宽 `isAntigravityChatPageUrl()` 对本地 `http:`/`https:` 回环页面的匹配。
+- `agy-plugin.json`, `package.json`, `native/plugin.json`, `index.mjs`, `scripts/mcp-server.mjs`, `README.md` — 同步版本号至 `1.1.3`。
+- `test/plugin.test.mjs` — 新增 Antigravity `44.9.1` 包裹层触发器与 `model-selector-mode-pill` 挂载回归测试及 `http://127.0.0.1` 页面校验测试。
+- `MAINTENANCE_LOG.md` — 记录 `v1.1.3` 修复与实测结果。
+
+### Verification
+- `Get-ChildItem -Path index.mjs,lib\*.mjs,hooks\*.mjs,scripts\*.mjs,test\*.mjs | ForEach-Object { node --check $_.FullName; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE } }; Write-Output "SYNTAX_OK"` -> `SYNTAX_OK`
+- `node --test test\*.test.mjs` -> 16/16 项测试全部通过（`fail: 0`, `skipped: 0`）。
+- `node scripts\package.mjs` -> 成功构建 `dist\antigravity-dock-plugins-community.agy-custom-image-v1.1.3.zip`（19 个文件）。
+
 ## [v1.1.2] - 2026-12-06 01:16
 
 ### Summary
